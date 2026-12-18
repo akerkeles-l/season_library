@@ -1,0 +1,12 @@
+$ flutter pub get
+bash: line 1: flutter: command not found
+Exit: 127
+$ flutter analyze
+bash: line 1: flutter: command not found
+Exit: 127
+$ flutter test
+bash: line 1: flutter: command not found
+Exit: 127
+$ flutter build apk --release
+bash: line 1: flutter: command not found
+Exit: 127

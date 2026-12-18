@@ -1,0 +1,41 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:autumn_pages/data/sample_books.dart';
+import 'package:autumn_pages/providers/cart_provider.dart';
+
+void main() {
+  group('CartProvider', () {
+    test('adds and removes a book and updates the total', () {
+      final cart = CartProvider();
+      final book = sampleBooks.first;
+
+      cart.toggle(book);
+      expect(cart.itemCount, 1);
+      expect(cart.contains(book.id), isTrue);
+      expect(cart.totalPrice, book.price);
+
+      cart.remove(book.id);
+      expect(cart.itemCount, 0);
+      expect(cart.totalPrice, 0);
+    });
+
+    test('clear removes every selected book', () {
+      final cart = CartProvider();
+      cart.toggle(sampleBooks[0]);
+      cart.toggle(sampleBooks[1]);
+
+      cart.clear();
+
+      expect(cart.itemCount, 0);
+      expect(cart.items, isEmpty);
+    });
+
+    test('unavailable books cannot be added', () {
+      final cart = CartProvider();
+      final unavailable = sampleBooks.firstWhere((book) => !book.isAvailable);
+
+      cart.toggle(unavailable);
+
+      expect(cart.itemCount, 0);
+    });
+  });
+}

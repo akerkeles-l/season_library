@@ -1,0 +1,539 @@
+// NOTE: these tests were written without a Flutter SDK in the author's
+// environment, so they have NOT been run yet. Run them with:  flutter test
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:autumn_pages/main.dart';
+import 'package:autumn_pages/models/book.dart';
+import 'package:autumn_pages/models/note_item.dart';
+import 'package:autumn_pages/models/season.dart';
+import 'package:autumn_pages/providers/cart_provider.dart';
+import 'package:autumn_pages/screens/api_book_details_screen.dart';
+import 'package:autumn_pages/screens/api_books_screen.dart';
+import 'package:autumn_pages/screens/notes_screen.dart';
+import 'package:autumn_pages/services/open_library_service.dart';
+import 'package:autumn_pages/theme/app_theme.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const _searchBody = '''
+{"numFound": 2, "docs": [
+  {"key": "/works/OL1W", "title": "The Lantern Road", "author_name": ["Ada North"],
+   "subject": ["Adventure"], "ratings_average": 4.25, "ratings_count": 12,
+   "first_publish_year": 1999},
+  {"key": "/works/OL2W", "title": "Quiet Pages"}
+]}
+''';
+
+/// A service whose HTTP client answers with [status] and [body] (no internet).
+OpenLibraryService fakeService({int status = 200, String body = _searchBody}) {
+  return OpenLibraryService(
+    client: MockClient((request) async => http.Response(body, status)),
+  );
+}
+
+/// Wraps a screen with the Provider and the theme that the real app has.
+Widget wrap(Widget screen) {
+  return ChangeNotifierProvider(
+    create: (_) => CartProvider(),
+    child: MaterialApp(theme: AppTheme.forSeason(Season.autumn), home: screen),
+  );
+}
+
+void main() {
+  // ------------------------------------------------------------------
+  // Lab 10
+  // ------------------------------------------------------------------
+  group('Book.fromJson - Open Library (Lab 10)', () {
+    test('reads a search result', () {
+      final json = jsonDecode('''
+        {"key": "/works/OL45883W", "title": "Pride and Prejudice",
+         "author_name": ["Jane Austen"], "cover_i": 8739161,
+         "subject": ["Romance", "Classic"], "ratings_average": 4.1,
+         "ratings_count": 3000, "first_publish_year": 1813}
+      ''');
+      final book = Book.fromJson(json);
+
+      expect(book.id, 'OL45883W');
+      expect(book.author, 'Jane Austen');
+      expect(book.genre, 'Romance');
+      expect(book.rating, 4.1);
+      expect(book.ratingCount, 3000);
+      expect(book.publishYear, 1813);
+      expect(book.heroTag, 'book_image_OL45883W');
+      expect(book.deepLink, 'narxoz://library/book/OL45883W');
+      expect(book.coverUrl, 'https://covers.openlibrary.org/b/id/8739161-L.jpg');
+      expect(book.galleryUrls.length, 1); // one cover = one page
+    });
+
+    test('missing fields get safe defaults', () {
+      final book = Book.fromJson({'key': '/works/OL1W'});
+
+      expect(book.title, 'Untitled book');
+      expect(book.author, 'Unknown author');
+      expect(book.genre, 'Fiction');
+      expect(book.hasRating, isFalse);
+      expect(book.ratingCount, 0);
+      expect(book.publishYear, isNull);
+      expect(book.coverId, isNull);
+      expect(book.galleryUrls, isEmpty);
+      expect(book.synopsis, Book.noDescription);
+      expect(book.price, Book.demoPrice);
+    });
+
+    test('null and wrong-typed fields do not crash', () {
+      final book = Book.fromJson({
+        'key': '/works/OL9W',
+        'title': null,
+        'author_name': null,
+        'subject': 'not a list',
+        'cover_i': 'abc',
+        'ratings_average': null,
+        'ratings_count': 'many',
+        'first_publish_year': null,
+        'first_sentence': [],
+      });
+
+      expect(book.title, 'Untitled book');
+      expect(book.author, 'Unknown author');
+      expect(book.coverId, isNull);
+      expect(book.rating, 0);
+      expect(book.ratingCount, 0);
+    });
+
+    test('an invalid cover id (0 or -1) is ignored', () {
+      expect(Book.fromJson({'key': '/works/A', 'cover_i': -1}).coverId, isNull);
+      expect(Book.fromJson({'key': '/works/A', 'cover_i': 0}).coverId, isNull);
+    });
+
+    test('the gallery never repeats a cover', () {
+      final book = Book.fromJson({'key': '/works/A', 'cover_i': 5})
+          .copyWithDetails(extraCoverIds: [5, 6, 6, 7]);
+      expect(book.galleryUrls.length, 3);
+    });
+  });
+
+  group('OpenLibraryService parsing (Lab 10)', () {
+    test('reads the docs list', () {
+      final books = OpenLibraryService.parseSearchResponse(_searchBody);
+      expect(books.length, 2);
+      expect(books.first.title, 'The Lantern Road');
+      expect(books.last.author, 'Unknown author');
+    });
+
+    test('empty results give an empty list', () {
+      expect(OpenLibraryService.parseSearchResponse('{"docs": []}'), isEmpty);
+    });
+
+    test('items without a key and duplicates are skipped', () {
+      final books = OpenLibraryService.parseSearchResponse(
+        '{"docs": [{"title": "No key"}, {"key": "/works/A"}, {"key": "/works/A"}, 5]}',
+      );
+      expect(books.length, 1);
+      expect(books.single.id, 'A');
+    });
+
+    test('invalid JSON and a missing docs list are bad data', () {
+      expect(
+        () => OpenLibraryService.parseSearchResponse('<html>oops</html>'),
+        throwsA(isA<BookLoadException>()
+            .having((e) => e.error, 'error', BookLoadError.badData)),
+      );
+      expect(
+        () => OpenLibraryService.parseSearchResponse('{"numFound": 0}'),
+        throwsA(isA<BookLoadException>()
+            .having((e) => e.error, 'error', BookLoadError.badData)),
+      );
+    });
+
+    test('work details: description as text or as object, covers filtered', () {
+      final book = Book.fromJson({'key': '/works/OL1W', 'cover_i': 1});
+
+      final asText = OpenLibraryService.parseWorkResponse(
+          book, '{"description": " A long story. ", "covers": [1, 2, -1]}');
+      expect(asText.synopsis, 'A long story.');
+      expect(asText.galleryUrls.length, 2);
+
+      final asObject = OpenLibraryService.parseWorkResponse(
+          book, '{"description": {"type": "/type/text", "value": "Object text"}}');
+      expect(asObject.synopsis, 'Object text');
+
+      final none = OpenLibraryService.parseWorkResponse(book, '{}');
+      expect(none.synopsis, Book.noDescription);
+      expect(none.galleryUrls.length, 1);
+    });
+  });
+
+  group('OpenLibraryService errors (Lab 10)', () {
+    test('HTTP 200 returns books', () async {
+      final books = await fakeService().searchBooks();
+      expect(books.length, 2);
+    });
+
+    test('the request uses the Open Library search endpoint', () async {
+      Uri? seen;
+      final service = OpenLibraryService(
+        client: MockClient((request) async {
+          seen = request.url;
+          return http.Response(_searchBody, 200);
+        }),
+      );
+      await service.searchBooks();
+      expect(seen?.host, 'openlibrary.org');
+      expect(seen?.path, '/search.json');
+      expect(seen?.queryParameters['q'], 'fiction');
+      expect(seen?.queryParameters['limit'], '20');
+    });
+
+    test('HTTP 500 is a server error', () async {
+      expect(
+        fakeService(status: 500, body: 'x').searchBooks(),
+        throwsA(isA<BookLoadException>()
+            .having((e) => e.error, 'error', BookLoadError.server)),
+      );
+    });
+
+    test('HTTP 429 is rate limiting', () async {
+      expect(
+        fakeService(status: 429, body: 'x').searchBooks(),
+        throwsA(isA<BookLoadException>()
+            .having((e) => e.error, 'error', BookLoadError.rateLimited)),
+      );
+    });
+
+    test('a failed connection is a connection error', () async {
+      final service = OpenLibraryService(
+        client: MockClient((request) async => throw http.ClientException('no network')),
+      );
+      expect(
+        service.searchBooks(),
+        throwsA(isA<BookLoadException>()
+            .having((e) => e.error, 'error', BookLoadError.connection)),
+      );
+    });
+
+    test('a slow answer is a timeout', () async {
+      final service = OpenLibraryService(
+        timeout: const Duration(milliseconds: 20),
+        client: MockClient((request) async {
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          return http.Response(_searchBody, 200);
+        }),
+      );
+      expect(
+        service.searchBooks(),
+        throwsA(isA<BookLoadException>()
+            .having((e) => e.error, 'error', BookLoadError.timeout)),
+      );
+    });
+  });
+
+  group('ApiBooksScreen states (Lab 10)', () {
+    testWidgets('loading, then the list of books', (tester) async {
+      final completer = Completer<http.Response>();
+      final service = OpenLibraryService(
+        client: MockClient((request) => completer.future),
+      );
+      await tester.pumpWidget(wrap(ApiBooksScreen(service: service)));
+
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.text('Loading books...'), findsOneWidget);
+
+      completer.complete(http.Response(_searchBody, 200));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byType(ListView), findsOneWidget);
+      expect(find.text('The Lantern Road'), findsOneWidget);
+      expect(find.text('Quiet Pages'), findsOneWidget);
+      expect(find.text('Unknown author'), findsOneWidget);
+    });
+
+    testWidgets('error shows a message and Retry makes a new request', (tester) async {
+      var requests = 0;
+      var fail = true;
+      final service = OpenLibraryService(
+        client: MockClient((request) async {
+          requests++;
+          return fail ? http.Response('x', 503) : http.Response(_searchBody, 200);
+        }),
+      );
+      await tester.pumpWidget(wrap(ApiBooksScreen(service: service)));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('HTTP 503'), findsWidgets);
+      expect(find.text('Retry Connection'), findsOneWidget);
+      expect(requests, 1);
+
+      fail = false;
+      await tester.tap(find.text('Retry Connection'));
+      await tester.pumpAndSettle();
+
+      expect(requests, 2);
+      expect(find.text('The Lantern Road'), findsOneWidget);
+    });
+
+    testWidgets('empty result shows a message, not a blank screen', (tester) async {
+      await tester.pumpWidget(
+        wrap(ApiBooksScreen(service: fakeService(body: '{"docs": []}'))),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('no books'), findsOneWidget);
+      expect(find.text('Retry Connection'), findsOneWidget);
+    });
+
+    testWidgets('tapping a book opens the details screen', (tester) async {
+      await tester.pumpWidget(wrap(ApiBooksScreen(service: fakeService())));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('The Lantern Road'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Book details'), findsOneWidget);
+    });
+  });
+
+  group('ApiBookDetailsScreen (Lab 10)', () {
+    final book = OpenLibraryService.parseSearchResponse(_searchBody).first;
+    final worksService = fakeService(
+      body: '{"description": "A long description.", "covers": []}',
+    );
+
+    testWidgets('shows author, year, rating, description and one cover page',
+        (tester) async {
+      await tester.pumpWidget(
+        wrap(ApiBookDetailsScreen(book: book, service: worksService)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('The Lantern Road'), findsOneWidget);
+      expect(find.text('by Ada North'), findsOneWidget);
+      expect(find.textContaining('1999'), findsOneWidget);
+      expect(find.text('A long description.'), findsOneWidget);
+      expect(find.byKey(const Key('cover_carousel')), findsOneWidget);
+      expect(find.text('1 / 1'), findsOneWidget); // no cover: one placeholder page
+      expect(find.byKey(const Key('cover_placeholder')), findsWidgets);
+    });
+
+    testWidgets('Add to Cart and Remove from Cart update the badge', (tester) async {
+      await tester.pumpWidget(
+        wrap(ApiBookDetailsScreen(book: book, service: worksService)),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Add to Cart'));
+      await tester.pump();
+      expect(find.text('Remove from Cart'), findsOneWidget);
+      expect(find.text('1'), findsOneWidget); // badge
+
+      await tester.tap(find.text('Remove from Cart'));
+      await tester.pump();
+      expect(find.text('Add to Cart'), findsOneWidget);
+      expect(find.text('1'), findsNothing);
+    });
+
+    testWidgets('Share opens the link and Copy shows a SnackBar', (tester) async {
+      await tester.pumpWidget(
+        wrap(ApiBookDetailsScreen(book: book, service: worksService)),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('Share book'));
+      await tester.pumpAndSettle();
+      expect(find.text('narxoz://library/book/OL1W'), findsOneWidget);
+
+      await tester.tap(find.text('Copy'));
+      await tester.pumpAndSettle();
+      expect(find.text('Link copied'), findsOneWidget);
+    });
+  });
+
+  // ------------------------------------------------------------------
+  // Lab 11
+  // ------------------------------------------------------------------
+  group('NoteItem (Lab 11)', () {
+    test('toJson and fromJson keep all fields', () {
+      final note = NoteItem(
+        id: '1',
+        title: 'Buy a book',
+        dateText: '1.9.2026',
+        isCompleted: true,
+      );
+
+      final copy = NoteItem.fromJson(jsonDecode(jsonEncode(note.toJson())));
+
+      expect(copy.id, '1');
+      expect(copy.title, 'Buy a book');
+      expect(copy.dateText, '1.9.2026');
+      expect(copy.isCompleted, isTrue);
+    });
+
+    test('a list survives encodeList -> decodeList', () {
+      final notes = [
+        NoteItem(id: '1', title: 'A', dateText: 'today'),
+        NoteItem(id: '2', title: 'B', dateText: 'today', isCompleted: true),
+      ];
+      final copy = NoteItem.decodeList(NoteItem.encodeList(notes));
+
+      expect(copy.map((n) => n.title), ['A', 'B']);
+      expect(copy.map((n) => n.isCompleted), [false, true]);
+    });
+
+    test('missing or broken saved data gives an empty list', () {
+      expect(NoteItem.decodeList(null), isEmpty);
+      expect(NoteItem.decodeList(''), isEmpty);
+      expect(NoteItem.decodeList('not json {'), isEmpty);
+      expect(NoteItem.decodeList('{"a": 1}'), isEmpty);
+    });
+
+    test('a broken item is skipped, the others are kept', () {
+      final notes = NoteItem.decodeList(
+        '[5, {"id": "1", "title": "ok"}, {"title": "no id"}]',
+      );
+      expect(notes.length, 1);
+      expect(notes.single.title, 'ok');
+    });
+
+    test('fromJson handles missing and wrong-typed fields', () {
+      final note = NoteItem.fromJson({'id': 7, 'isCompleted': 'yes'});
+      expect(note.id, '7');
+      expect(note.title, '');
+      expect(note.isCompleted, isFalse);
+    });
+  });
+
+  group('NotesScreen + SharedPreferences (Lab 11)', () {
+    Future<SharedPreferences> freshPrefs([Map<String, Object> values = const {}]) async {
+      SharedPreferences.setMockInitialValues(values);
+      return SharedPreferences.getInstance();
+    }
+
+    Future<void> openNotes(WidgetTester tester, SharedPreferences prefs) async {
+      await tester.pumpWidget(wrap(NotesScreen(prefs: prefs)));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('shows Guest User and an empty list at first', (tester) async {
+      final prefs = await freshPrefs();
+      await openNotes(tester, prefs);
+
+      expect(find.text('Hello, Guest User'), findsOneWidget);
+      expect(find.text('No notes yet'), findsOneWidget);
+    });
+
+    testWidgets('Save stores the name and shows a SnackBar', (tester) async {
+      final prefs = await freshPrefs();
+      await openNotes(tester, prefs);
+
+      await tester.enterText(find.widgetWithText(TextField, 'Display name'), 'Aigerim');
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Name saved'), findsOneWidget);
+      expect(find.text('Hello, Aigerim'), findsOneWidget);
+      expect(prefs.getString('user_display_name'), 'Aigerim');
+    });
+
+    testWidgets('add, complete and delete notes are saved', (tester) async {
+      final prefs = await freshPrefs();
+      await openNotes(tester, prefs);
+
+      Future<void> addNote(String text) async {
+        await tester.enterText(find.widgetWithText(TextField, 'New note'), text);
+        await tester.tap(find.text('Add'));
+        await tester.pumpAndSettle();
+      }
+
+      await addNote('Read Dune');
+      await addNote('Return library book');
+      expect(NoteItem.decodeList(prefs.getString('saved_notes')).length, 2);
+
+      // newest first: "Return library book" is on top
+      await tester.tap(find.byType(Checkbox).first);
+      await tester.pumpAndSettle();
+      var saved = NoteItem.decodeList(prefs.getString('saved_notes'));
+      expect(saved.first.title, 'Return library book');
+      expect(saved.first.isCompleted, isTrue);
+      expect(saved.last.isCompleted, isFalse);
+
+      await tester.tap(find.byIcon(Icons.delete_outline).first);
+      await tester.pumpAndSettle();
+      saved = NoteItem.decodeList(prefs.getString('saved_notes'));
+      expect(saved.length, 1);
+      expect(saved.single.title, 'Read Dune');
+      expect(find.text('Return library book'), findsNothing);
+    });
+
+    testWidgets('a restart (new screen, same stored data) keeps everything',
+        (tester) async {
+      final stored = NoteItem.encodeList([
+        NoteItem(id: '1', title: 'Done note', dateText: '1.1.2026', isCompleted: true),
+        NoteItem(id: '2', title: 'Open note', dateText: '2.1.2026'),
+      ]);
+      final prefs = await freshPrefs({
+        'user_display_name': 'Aigerim',
+        'saved_notes': stored,
+      });
+      await openNotes(tester, prefs);
+
+      expect(find.text('Hello, Aigerim'), findsOneWidget);
+      expect(find.text('Done note'), findsOneWidget);
+      expect(find.text('Open note'), findsOneWidget);
+      final boxes = tester.widgetList<Checkbox>(find.byType(Checkbox)).toList();
+      expect(boxes.map((c) => c.value), [true, false]);
+    });
+
+    testWidgets('broken saved JSON does not crash the screen', (tester) async {
+      final prefs = await freshPrefs({'saved_notes': 'garbage ['});
+      await openNotes(tester, prefs);
+
+      expect(find.text('No notes yet'), findsOneWidget);
+    });
+  });
+
+  group('Dark mode persistence (Lab 11)', () {
+    Brightness brightnessOf(WidgetTester tester) =>
+        Theme.of(tester.element(find.byType(Scaffold).first)).brightness;
+
+    testWidgets('starts light when nothing is saved', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      await tester.pumpWidget(AutumnPagesApp(prefs: prefs));
+
+      expect(brightnessOf(tester), Brightness.light);
+    });
+
+    testWidgets('starts dark when the saved value is true', (tester) async {
+      SharedPreferences.setMockInitialValues({'app_theme_dark_mode': true});
+      final prefs = await SharedPreferences.getInstance();
+      await tester.pumpWidget(AutumnPagesApp(prefs: prefs));
+
+      expect(brightnessOf(tester), Brightness.dark);
+    });
+
+    testWidgets('the Profile switch changes the theme and saves it', (tester) async {
+      tester.view.physicalSize = const Size(900, 2600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      await tester.pumpWidget(AutumnPagesApp(prefs: prefs));
+
+      await tester.tap(find.text('Profile'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(SwitchListTile, 'Dark mode'));
+      await tester.pumpAndSettle();
+
+      expect(brightnessOf(tester), Brightness.dark);
+      expect(prefs.getBool('app_theme_dark_mode'), isTrue);
+    });
+  });
+}
